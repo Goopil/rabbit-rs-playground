@@ -41,6 +41,85 @@
 > the consume path; the adaptive profile rides at 71.2 jobs/s on the same harness (v0.3.6
 > baseline: 105). Suite: 83 tests, 77 pass, 6 skip, 0 fail.
 >
+> **Session 2026-10-26 — v0.3.14** (package + ext 0.3.14 lockstep — covers the noteless 0.3.13 +
+> 0.3.14 pair). Delta-driven campaign: no release notes exist for either release (GitHub releases
+> live only on the native repo, both noteless), so scope came from diffing the dists. **The delta
+> is surgical: the Laravel package changes 6 files — `php: ^8.4` → `^8.2` (8.2/8.3 platform
+> widening), `EXTENSION_CONSTRAINT` ^0.3.12 → ^0.3.14, README/docs — and the native ext's 24
+> commits carry exactly one runtime change, `Gate the MSHUTDOWN registry close under !PHP_ZTS`
+> (inert for NTS workers); the rest ships Linux ZTS binaries, 8.2/8.3 install-path validation,
+> migration docs (php-amqplib / laravel-queue-rabbitmq) and an ext-php-rs 0.15-vs-0.16 A/B bench.
+> Zero queue-path code on either side.** Composer lock refreshed from the 0.3.7-era committed lock
+> (43 updates + 1 new polyfill — laravel/framework 13.31→13.38, brick/math 0.18→1.0 major,
+> nette/schema 1.3→1.4) and the refresh **clears all three advisories from the v0.3.12 report:
+> `composer audit --locked` is now clean** (commonmark 2.10.4, http-foundation 8.1.9). Phase 0:
+> pie failed transiently on the first build (GitHub API), retry green; doctor 0 failures, DLQ
+> canary ok; **suite 93 tests, 89 pass, 0 fail, 4 skip** — the 5→4 skip delta vs 0.3.12 is guard
+> noise, not upstream: the bug-10.1 `size()` guard alone flips skip/pass/skip across three filtered
+> re-runs (quorum stats lag ~1-2 s, the documented gotcha the guard tolerates by design). Phase-1
+> probes all green (bulk bounds + partial success, K8s probes, worker errors, pop(null) contract
+> unchanged). **Phase 2 green: cut-recovery 215 → 0 with 0 ERROR in the run window (#309 holds —
+> the script's cumulative `grep -c ERROR` printed 225068: full-history grep over a binary-detected
+> log; the window-scoped count is 0, script annotated); safety matrix + unroutable green; sentinel
+> failover 0 errors; valkey stack restarted, cache write ok. Soak 45 min: queue drained, supervisor
+> flat at 86.0 MB — but the child's RSS deviates from the flat contract: 88.6 → 123.4 MB linearly
+> (~16 KB/s for ~37 min) then plateau for the last 8 min; the slope reproduces at 90 s scale
+> (+2.1 MB in a 1-min probe). Unexplained by the code delta on either repo — suspect the transitive
+> framework refresh or native allocator steady-state; bounded and unremarkable in absolute terms,
+> but the "RSS flat" pin is deviated and deserves an upstream nudge (their own 0.15-vs-0.16 memory
+> A/B bench is the right harness).** Throughput A/B: two runs moved in opposite directions
+> (fixed-16 66.2 then 48.5; adaptive 58.3 then 72.5 vs the 0.3.12 pair 70.6/78.1) — run-to-run
+> variance on the shared VM dominates (±25 %), no reliable signal either way; empty-drain stable at
+> 4.2-4.5 s (#319 holds). Lab notes: container clock is UTC vs host CET (mixed logs differ by
+> exactly 1 h); `composer archive goopil/rabbit-rs-laravel v0.3.12` does not resolve on packagist
+> while v0.3.14 does (dist diff done via GitHub tags); the soak script exits 1 by construction on a
+> healthy run (tinker/kill plumbing — the verdict is the printed assertions); throughput run 1
+> chained seconds after the soak teardown and the cold re-run moved the numbers the other way.
+> Suite: 93 tests, 89 pass, 4 skip, 0 fail.
+>
+> **Session 2026-10-25 — v0.3.12** (package + ext 0.3.12 lockstep). Pre-launch validation campaign
+> on a rebuilt VM (the colima default had silently starved at 2 CPU / 2 GiB — MySQL OOM-killed,
+> exit 137, and load-flaky tests for a whole session; rebuilt 4 CPU / 12 GiB / 100 disk).
+> **Suite baseline on the healthy VM: 93 tests, 88 pass, 0 fail, 5 skip**; 7 new native-surface
+> pins (`tests/Feature/RabbitRsNativeSurfaceTest.php`) — Pool passive probe + flush, verifyExchange,
+> the native canary lifecycle, the doctor DLX canary without management_url, the delay-guard native
+> probe, the depth-sampler native fallback (incl. null degrade), topology command native exchange
+> verification — all green. **Phase-1 probes — every contract re-verified, zero regressions:**
+> bulk() enforces both bounds (256 msgs / 1 MiB cumulative) with chunking, **partial success
+> preserved** (fat chunk fails with the native limit error, earlier chunks land; a single depth read
+> right after the throw reads 0 because quorum stats lag ~1-2 s — poll 10 s for the truth); K8s
+> probes alive/ready/startup → 0, staleness detected under SIGSTOP and recovering, prestop drains
+> without fighting the restart budget, broker accounting 10/10; typed errors on unknown `--queue`
+> and `pop(unknown)` (the actionable message names the resolution path), the `--min-workers=0`
+> floor; fleet stop with a SIGSTOPped child resolves in 15 s (< 20 s). **pop(null) contract
+> pinned: on a MULTI-subscription connection it does NOT throw — it silently resolves to the
+> connection default queue** (3-sub `rabbit-rs` resolved `default`); single-subscription no-throw
+> confirmed. Lab tooling notes (not upstream): the management purge endpoint is
+> `DELETE /api/queues/{vhost}/{name}/contents` (`POST /purge` → 405, silent under `>/dev/null`);
+> a var-built URL missing the `/api` prefix hits the GET-only UI route and answers 405
+> `allow: HEAD, GET, OPTIONS` — the URL-embedded-creds theory was a red herring; `tinker
+> --execute` re-exits 1 even on `exit(0)`; stale probe statefiles from dead workers litter
+> `storage/framework/rabbit-rs/probes/` and their pids are kill-traps. **Phase-2 — stability all
+> green:** cut-recovery replay (215 jobs, cut 12 s mid-drain): 215 → 0 after the heal, zero
+> terminal leak, supervisor exit 0, **0 production.ERROR in the run window** (#309 stays fixed);
+> the cut topology itself had vanished when the last consumer left (auto-delete side effect of the
+> colima restart) — recreated via management-API PUTs mirroring the ext's own declare args (quorum
+> + DLX + delivery-limit 20, byte-for-byte the roast-drain shape), and the declare-mode Pool
+> bring-up **races its first op** (first `size()` throws NOT_FOUND while the declare lands; a
+> second connect completes the next piece). Safety matrix: clear-race reads LOST in all three
+> modes (known 10.3 family), deferred teardown routes to the bucket in all modes; the dedicated
+> unroutable probe proves **safe mode still surfaces basic.returns on the next operation**
+> (`QueueException … was returned as unroutable (AMQP 312)`) while unsafe/blind stay silent — the
+> matrix F cell reads "NO exception" in safe mode only because it never makes the follow-up op.
+> Sentinel failover under load (master killed t+12, restarted t+40): **1450 ops, 0 exceptions** —
+> phpredis DNS warnings during the master-down window, sentinel re-discovery transparent to the
+> app. **Soak 45 min (200 jobs/10 s ≈ 54k jobs, 1 fixed worker): RSS flat** (child 88.1 → 88.6 MB,
+> +0.6%; supervisor constant 86.0 MB; 90 samples) and the queue drains at the end — LRU eviction
+> discipline holds. **Throughput A/B on the rebuilt VM: fixed-16 70.6 jobs/s (42.5 s / 3000),
+> adaptive 78.1 (38.4 s), empty-drain 4.0 s** — all three in the 0.3.7 band (0.3.6 baselines:
+> 12.9 / 105 / 19.6 s; the 0.3.6 adaptive 105 was measured on the old starved-VM session mix).
+> Suite: 93 tests, 88 pass, 5 skip, 0 fail.
+>
 > **Session 2026-09-13 — v0.3.2** (package + ext 0.3.2 lockstep — the package now enforces
 > `EXTENSION_CONSTRAINT ^0.3.2` at runtime; the doctor reports the constraint as satisfied).
 > The headline is the **auto-scaling / one-shot feature (upstream PR #262)**: `rabbit-rs:work`
@@ -175,7 +254,11 @@ v0.3.7 dist (package + ext 0.3.7, lockstep enforced at runtime).
 | #275 (canary false-fails behind a DLQ backlog) | #276, 0.3.4 | 3× `[ok]` behind a 63-message backlog; Horizon connection warns inconclusive |
 | Doctor "inheritance trap" lint | 0.3.4 | now `[ok] worker class … resolved through the package defaults` — informational, no longer a false warn |
 
-### Still open
+### Fixed upstream & live-verified (2026-09-25 — the #317/#318/#319 wave)
+
+All three 2026-09-16 roast findings are fixed upstream (goopil/rabbit-rs-laravel commits
+`a6d3104`, `6fc2b0f`, `39303a9` on top of `a12a3b2`) and re-verified live in this playground
+with A/B runs (0.3.7 dist vs the patched source) against the local `rabbitmq-simple` node:
 
 - **#317 — unbounded spawn/crash storm when a connection config fails to compile (fan-out)**
   (filed 2026-09-16): `rabbit-rs:work` with the fan-out plan and a broken prefetch env string
@@ -186,6 +269,13 @@ v0.3.7 dist (package + ext 0.3.7, lockstep enforced at runtime).
   dropping the connection from scaling") never surfaced on this path. The loud error's
   `stderr` field is empty for compile failures — the diagnostic only lives in the shared
   laravel.log.
+  **Fixed & verified:** the re-arm budget, its progress signals and the convergence window
+  are per-connection (EntryState); a budget-exhausted crashing entry is closed — no further
+  re-arms, no further scaler admissions. Live A/B (fan-out + malformed `RABBIT_RS_PREFETCH`
+  + backlog 30 on the crashing connection + `--max-workers=3`): 0.3.7 churned **127
+  crash-spawns in 40 s** and never concluded (killed by SIGTERM); the fix spawned **8
+  children total** and exited **1 in 11 s**, leaving the 30 jobs on the broker (fail-safe,
+  no silent consumption).
 - **#318 — the auto-scaler admits on its own unacked in-flight window (burst oscillation)**
   (filed 2026-09-16): the depth feeding admission now counts `messages_ready +
   messages_unacknowledged` (deliberate per the #308 fix — an in-flight window must stay
@@ -194,10 +284,18 @@ v0.3.7 dist (package + ext 0.3.7, lockstep enforced at runtime).
   workers for work already claimed and served — idle process churn on every burst, downscale
   comes back later. Verified live: 1 → 3 workers for 3 × 10 s jobs, ready stayed 0 throughout.
   The scaler should admit on `messages_ready` only; the drain check keeps the full reading.
+  **Fixed & verified:** the supervisor's depth callback takes a `readyOnly` flag — the
+  scaler reads `messages_ready` alone (`ManagementApi::queueDepth` readyOnly, forwarded
+  through `QueueDepthSampler::depths`), the drain check keeps the full reading. Live A/B
+  (baseline 1 worker, 3 × 10 s jobs on `work`): 0.3.7 climbed **1 → 3** on
+  `ready=0, unacked=3`; the fix **stayed at 1** for the whole burst.
 - **#319 — an empty `--stop-when-empty` drain costs ~19.6 s** (filed 2026-09-16): the
   bounded 15 s poll the #308 fix adds after a zero reading runs at full price on a genuinely
   empty queue — every CI drain smoke test eats ~20 s before exit. Needs a knob or a shorter
   window when the queue has been empty since start.
+  **Fixed & verified:** an entry whose gauge never read positive during this supervisor's
+  life skips the convergence window (no in-flight work to catch). Live A/B (empty
+  roast-drain drain): **19.51 s → 4.28 s**.
 - **15.2 — quorum-TTL release is a floor with no ceiling** (lazy expiry on an idle broker;
   observed minutes past the deadline). Broker semantics — **documented limitation, non-goal**
   per #253 (mitigated by the keep-alive redeclare of live bucket queues, #211); the
