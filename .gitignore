@@ -28,3 +28,6 @@ Homestead.yaml
 Thumbs.db
 
 /storage/framework/rabbit-rs/
+
+# upstream dist archives kept for source-delta review (campaign scratch)
+/storage/rr-arch/

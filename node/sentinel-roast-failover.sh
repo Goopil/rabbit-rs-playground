@@ -1,10 +1,13 @@
 #!/bin/sh
-# Sentinel roast A: failover UNDER LOAD.
+# Sentinel roast A: failover UNDER LOAD — run on the HOST (docker is needed
+# for the kill/restart; the writer rides sail exec into the container).
 # Writer loop (10 writes/s + 10 reads/s through the sentinel driver) for 90s;
-# the master is killed at t+12 and the container restarted at t+40.
-# Output: /tmp/sentinel-roast.jsonl (one line per op: t, op, ms, err) +
-# sentinel event feed /tmp/sentinel-events.txt.
-php /var/www/html/artisan tinker --execute '
+# the master is shut down at t+12 and the container restarted at t+40.
+# Output: container /tmp/sentinel-roast.jsonl (one line per op) + events on
+# stdout + a verdict block (op counts, error window).
+cd "$(dirname "$0")/.." || exit 1
+
+vendor/bin/sail exec laravel.test php artisan tinker --execute '
 $fh = fopen("/tmp/sentinel-roast.jsonl", "w");
 $t0 = microtime(true);
 while (microtime(true) - $t0 < 90) {
@@ -33,12 +36,22 @@ fclose($fh);
 echo "writer done\n";
 ' &
 WRITER=$!
+
 sleep 12
-echo "t+12: killing valkey-master" >> /tmp/sentinel-events.txt
-docker exec rabbit-rs-playground-valkey-master-1 valkey-cli shutdown nosave >> /tmp/sentinel-events.txt 2>&1
-echo "t+12: master shut down" >> /tmp/sentinel-events.txt
+echo "t+12: shutting down valkey-master"
+docker exec rabbit-rs-playground-valkey-master-1 valkey-cli shutdown nosave 2>&1 | head -2
+echo "t+12: master down (sentinel must promote a replica)"
 sleep 28
-echo "t+40: restarting old master container" >> /tmp/sentinel-events.txt
-docker start rabbit-rs-playground-valkey-master-1 >> /tmp/sentinel-events.txt 2>&1
+echo "t+40: restarting old master container"
+docker start rabbit-rs-playground-valkey-master-1
 wait $WRITER
-echo "=== events ==="; cat /tmp/sentinel-events.txt
+
+echo '=== verdict ==='
+vendor/bin/sail exec laravel.test sh -c '
+echo "total ops: $(wc -l < /tmp/sentinel-roast.jsonl)"
+echo "errors: $(grep -c "\"op\":\"e\"" /tmp/sentinel-roast.jsonl || true)"
+echo "--- first 3 errors (error window = failover downtime) ---"
+grep "\"op\":\"e\"" /tmp/sentinel-roast.jsonl | head -3
+echo "--- last 3 ops (must be error-free writes/reads after the restart) ---"
+tail -3 /tmp/sentinel-roast.jsonl
+'

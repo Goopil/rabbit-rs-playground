@@ -40,6 +40,17 @@ graduated into the suite (`tests/Feature/`).
 |--------|---------|
 | `sentinel-roast-failover.sh` | Failover UNDER LOAD: 10 writes/s + 10 reads/s through the sentinel driver, 90 s |
 
+## rr312 (release validation 0.3.10→0.3.12) — findings in `docs/upstream-rabbit-rs-laravel.md`
+
+| Script | Purpose |
+|--------|---------|
+| `rr312-bulk-chunking.sh` | bulk() chunking contract: 256 msgs / 1 MiB bounds, partial success, fat-message failure (in container) |
+| `rr312-probes.sh` | `rabbit-rs:probe` startup/ready/alive/prestop + statefile shape + staleness + prestop drain (in container) |
+| `rr312-worker-errors.sh` | `--queue` unknown typed error, `pop(null)`, `--min-workers` floor, fleet stop vs unresponsive child (in container) |
+| `rr312-throughput.sh` | 3000-job A/B fixed-16 vs adaptive + empty-drain cost (#282/#319) (in container) |
+| `rr312-soak.sh` | 30 min under load, worker RSS sampling (LRU eviction) (in container) |
+| `rr312-cut-recovery.sh` | 215 jobs, cut 12 s mid-drain through lab-toxiproxy (on host) |
+
 ## Protocol
 
 After editing any probe, verify the container sees the same file before

@@ -209,7 +209,11 @@ return [
         'rabbit-rs-cut' => [
             'driver' => 'rabbit-rs',
             'queue' => 'cut-drain',
-            'hosts' => 'host.docker.internal:24508',
+            /* Context isolation: owns its dead-letter topology like the roast
+               context (canaries and test failures never touch Horizon's
+               failed-jobs stream). Routes through the lab toxiproxy
+               (lab-toxiproxy, host port 24509 — the monorepo lab owns 24508). */
+            'hosts' => 'host.docker.internal:24509',
             'management_url' => 'http://host.docker.internal:15675',
             'vhost' => '/',
             'username' => 'guest',

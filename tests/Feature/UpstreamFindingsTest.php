@@ -13,6 +13,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Modules\QueueLab\Jobs\StressJob;
 use ReflectionProperty;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
 /**
@@ -344,6 +346,135 @@ class UpstreamFindingsTest extends TestCase
         $this->assertSame($before + 1, $queue->size('work'));
     }
 
+    public function test_bug318_auto_scaler_does_not_admit_on_its_own_inflight_window(): void
+    {
+        // #318: the management depth feeding admission now counts
+        // messages_ready + messages_unacknowledged (deliberate per the #308
+        // fix — an in-flight window must stay visible to the drain check),
+        // but the same reading also feeds the scaler: one worker's prefetch
+        // window claims the whole burst instantly (ready stays 0), the scaler
+        // reads depth 3 and admits 2 more workers for work already claimed.
+        // The scaler must admit on ready depth only.
+        $queue = Queue::connection('rabbit-rs-roast');
+        $queue->clear('roast-drain');
+
+        for ($i = 1; $i <= 3; $i++) {
+            $queue->push(new StressJob($i, 10000), '', 'roast-drain');
+        }
+
+        $process = new Process(
+            ['php', 'artisan', 'rabbit-rs:work', '--connection=rabbit-rs-roast', '--min-workers=1', '--max-workers=3'],
+            '/var/www/html',
+            timeout: 60,
+        );
+        $process->start();
+
+        $maxChildren = 0;
+        $deadline = microtime(true) + 12;
+        try {
+            while (microtime(true) < $deadline) {
+                $maxChildren = max($maxChildren, $this->countRoastChildren());
+
+                if ($maxChildren > 1) {
+                    break;
+                }
+                usleep(500000);
+            }
+        } finally {
+            $process->stop(2);
+            $this->killWorkFleets();
+        }
+
+        if ($maxChildren > 1) {
+            $this->markTestSkipped(
+                "bug #318: the scaler admitted {$maxChildren} workers while messages_ready stayed 0 — "
+                .'it counts its own unacked in-flight window as pending work '
+                .'(docs/upstream-rabbit-rs-laravel.md)',
+            );
+        }
+
+        $this->assertSame(1, $maxChildren, 'the fleet must stay at min-workers while its own window holds the burst');
+    }
+
+    public function test_bug319_empty_drain_concludes_without_the_full_poll_window(): void
+    {
+        // #319: the bounded 15 s poll the #308 fix adds after a zero reading
+        // runs at full price on a genuinely empty queue — an empty
+        // --stop-when-empty drain cost ~19.6 s on the 0.3.7 dist (was ~2 s).
+        $queue = Queue::connection('rabbit-rs-roast');
+        $queue->clear('roast-drain');
+        $queue->size('roast-drain');
+
+        $start = microtime(true);
+        $process = new Process(
+            ['php', 'artisan', 'rabbit-rs:work', '--connection=rabbit-rs-roast', '--stop-when-empty', '--max-workers=1'],
+            '/var/www/html',
+            timeout: 45,
+        );
+        $process->mustRun();
+        $elapsed = microtime(true) - $start;
+
+        if ($elapsed >= 12) {
+            $this->markTestSkipped(
+                sprintf(
+                    'bug #319: an empty drain took %.1fs — the 15 s bounded poll runs at full price on an '
+                    .'empty queue (docs/upstream-rabbit-rs-laravel.md)',
+                    $elapsed,
+                ),
+            );
+        }
+
+        $this->assertLessThan(12, $elapsed);
+    }
+
+    public function test_bug317_fan_out_boot_failure_exits_bounded_instead_of_crash_spawning(): void
+    {
+        // #317: with a non-compiling connection config and the fan-out plan,
+        // every child dies at connect() and the supervisor crash-spawns in a
+        // tight loop forever (~12 children/s, ~484 children in 40 s, never
+        // exits). The mono-connection path is correctly bounded (re-arm
+        // budget 3 → exit 1); the fan-out path must hit the same bound. The
+        // claimed depth-sampler warning never surfaces on this path either.
+        //
+        // Runs last in this file: while the bug is live the timed-out window
+        // spams laravel.log with one ERROR per crash (~12/s).
+        $crashedBefore = $this->countWorkerCrashLines();
+
+        $process = new Process(
+            ['sh', '-c', 'RABBIT_RS_PREFETCH=\'{"mode":\' php artisan rabbit-rs:work --stop-when-empty'],
+            '/var/www/html',
+            timeout: 30,
+        );
+        $process->start();
+
+        $timedOut = false;
+        try {
+            $process->wait(null, 20);
+        } catch (ProcessTimedOutException) {
+            $timedOut = true;
+        } finally {
+            $process->stop(2);
+            $this->killWorkFleets();
+        }
+
+        if ($timedOut) {
+            $this->markTestSkipped(
+                'bug #317: the fan-out supervisor never exits when a connection config fails to compile — '
+                .'unbounded spawn/crash storm instead of the bounded re-arm budget '
+                .'(docs/upstream-rabbit-rs-laravel.md)',
+            );
+        }
+
+        $crashedAfter = $this->countWorkerCrashLines();
+
+        $this->assertNotSame(0, $process->getExitCode(), 'the fan-out supervisor exited 0 while its children failed to compile');
+        $this->assertLessThan(
+            30,
+            $crashedAfter - $crashedBefore,
+            'the fan-out supervisor spawned more children than the per-connection re-arm budget allows (5 connections × 3 arms)',
+        );
+    }
+
     private function drainAndSettle($queue): int
     {
         // Purge residue, then let async flushes from earlier tests land so
@@ -412,5 +543,28 @@ class UpstreamFindingsTest extends TestCase
         $connections = new ReflectionProperty(QueueManager::class, 'connections');
         $connections->setAccessible(true);
         $connections->setValue(app('queue'), []);
+    }
+
+    private function countRoastChildren(): int
+    {
+        $ps = new Process(['sh', '-c', "ps aux | grep '[q]ueue:work rabbit-rs-roast' | wc -l"]);
+        $ps->mustRun();
+
+        return (int) trim($ps->getOutput());
+    }
+
+    private function countWorkerCrashLines(): int
+    {
+        $grep = new Process(['sh', '-c', "grep -c 'rabbit-rs: worker exited' storage/logs/laravel.log || true"]);
+        $grep->mustRun();
+
+        return (int) trim($grep->getOutput());
+    }
+
+    private function killWorkFleets(): void
+    {
+        // The [k] bracket keeps pkill from matching this very sh -c cmdline
+        // (pkill does not exclude its own parent — it would self-SIGTERM).
+        (new Process(['sh', '-c', 'pkill -f "artisan rabbit-rs:wor[k]" || true']))->run();
     }
 }

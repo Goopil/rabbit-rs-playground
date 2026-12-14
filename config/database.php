@@ -181,6 +181,21 @@ return [
             ],
         ],
 
+        // Horizon instrumentation must not ride the sentinel stack: it is a
+        // dashboard dependency, so it targets the valkey master directly and
+        // stays functional on host-side runs where the sentinel forwards are
+        // not reachable (the sentinel path resolves container hostnames).
+        'horizon' => [
+            'client' => 'phpredis',
+            'host' => env('REDIS_HORIZON_HOST', '127.0.0.1'),
+            'port' => env('REDIS_HORIZON_PORT', 6390),
+            'password' => env('REDIS_PASSWORD'),
+            'database' => env('REDIS_HORIZON_DB', 0),
+            'options' => [
+                'prefix' => env('REDIS_PREFIX', ''),
+            ],
+        ],
+
     ],
 
 ];
